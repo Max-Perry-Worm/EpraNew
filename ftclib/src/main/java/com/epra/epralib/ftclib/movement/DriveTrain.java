@@ -48,7 +48,7 @@ public class DriveTrain {
 
         final Angle angle;
 
-        /// Signifies the location of a drive [Motor] on the robot.
+        /// Signifies the location of a [Motor] on the robot.
         ///
         /// These positions are useful when coordinating different [DriveType]s.
         /// @param a The angle of the motor relative to the robot.
@@ -124,6 +124,143 @@ public class DriveTrain {
     private final Map<String, Orientation> orientation = new HashMap<>();
 
     private final DriveType driveType;
+
+    /** Direction for encoder-assisted strafing. */
+    public enum Direction { LEFT, RIGHT }
+
+    // Robot-specific calibration. Set these before using distance-based strafing.
+    private double strafeTicksPerInch = Double.NaN;
+    private double maxStrafeInchesPerSecond = Double.NaN;
+
+    /**
+     * Configure strafe calibration. ticksPerInch is the average absolute drive-encoder
+     * ticks per inch of sideways robot travel. maxInchesPerSecond is measured at power 1.0.
+     */
+    public void setStrafeCalibration(double ticksPerInch, double maxInchesPerSecond) {
+        if (!(ticksPerInch > 0) || !(maxInchesPerSecond > 0)
+                || !Double.isFinite(ticksPerInch) || !Double.isFinite(maxInchesPerSecond)) {
+            throw new IllegalArgumentException("Strafe calibration values must be positive and finite.");
+        }
+        this.strafeTicksPerInch = ticksPerInch;
+        this.maxStrafeInchesPerSecond = maxInchesPerSecond;
+    }
+
+    /** Start a named-parameter strafe operation. Call exactly two of speed(), time(), distance(), then run(). */
+    public StrafeBuilder strafe(Direction direction) {
+        if (direction == null) throw new IllegalArgumentException("Direction cannot be null.");
+        return new StrafeBuilder(direction);
+    }
+
+    public final class StrafeBuilder {
+        private final Direction direction;
+        private Double requestedSpeed;
+        private Double requestedTime;
+        private Double requestedDistance;
+
+        private StrafeBuilder(Direction direction) { this.direction = direction; }
+
+        /** Motor power, from 0.0 through 1.0. */
+        public StrafeBuilder speed(double speed) {
+            requestedSpeed = speed;
+            return this;
+        }
+
+        /** Duration in seconds. */
+        public StrafeBuilder time(double seconds) {
+            requestedTime = seconds;
+            return this;
+        }
+
+        /** Sideways travel in inches. */
+        public StrafeBuilder distance(double inches) {
+            requestedDistance = inches;
+            return this;
+        }
+
+        /** Execute the strafe. This is blocking; call from a LinearOpMode autonomous routine. */
+        public void run() {
+            int supplied = (requestedSpeed != null ? 1 : 0)
+                    + (requestedTime != null ? 1 : 0)
+                    + (requestedDistance != null ? 1 : 0);
+            if (supplied != 2) {
+                throw new IllegalStateException("Strafe requires exactly two of speed(), time(), and distance().");
+            }
+            if (driveType != DriveType.MECANUM) {
+                throw new IllegalStateException("Encoder-assisted strafe currently requires DriveType.MECANUM.");
+            }
+            if (requestedSpeed != null && (!Double.isFinite(requestedSpeed)
+                    || requestedSpeed <= 0 || requestedSpeed > 1)) {
+                throw new IllegalArgumentException("Speed must be greater than 0 and at most 1.");
+            }
+            if (requestedTime != null && (!Double.isFinite(requestedTime) || requestedTime <= 0)) {
+                throw new IllegalArgumentException("Time must be positive seconds.");
+            }
+            if (requestedDistance != null && (!Double.isFinite(requestedDistance) || requestedDistance <= 0)) {
+                throw new IllegalArgumentException("Distance must be positive inches.");
+            }
+            if (requestedDistance != null && !(strafeTicksPerInch > 0)) {
+                throw new IllegalStateException("Call setStrafeCalibration(ticksPerInch, maxInchesPerSecond) first.");
+            }
+
+            double powerValue;
+            if (requestedSpeed != null) {
+                powerValue = requestedSpeed;
+            } else {
+                if (!(maxStrafeInchesPerSecond > 0)) {
+                    throw new IllegalStateException("Call setStrafeCalibration(ticksPerInch, maxInchesPerSecond) first.");
+                }
+                // Approximate required power from calibrated full-power speed.
+                powerValue = requestedDistance / (requestedTime * maxStrafeInchesPerSecond);
+                if (powerValue > 1) throw new IllegalArgumentException("Requested distance/time exceeds calibrated maximum speed.");
+                if (powerValue <= 0) throw new IllegalArgumentException("Calculated speed must be positive.");
+            }
+
+            Map<String, Double> startPositions = new HashMap<>();
+            if (requestedDistance != null) {
+                for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
+                    MotorController mc = entry.getValue();
+                    if (!mc.positionMonitoringEnabled()) {
+                        throw new IllegalStateException("Every drive motor must have encoder position monitoring enabled.");
+                    }
+                    startPositions.put(entry.getKey(), mc.getCurrentPosition());
+                }
+                if (startPositions.size() < 4) {
+                    throw new IllegalStateException("At least four configured drive motors are required for mecanum strafing.");
+                }
+            }
+
+            long startNanos = System.nanoTime();
+            double strafeSign = (direction == Direction.LEFT) ? 1.0 : -1.0;
+            try {
+                while (true) {
+                    if (Thread.currentThread().isInterrupted()) break;
+                    double elapsed = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+                    if (requestedTime != null && elapsed >= requestedTime) break;
+                    if (requestedDistance != null) {
+                        double totalTicks = 0;
+                        int count = 0;
+                        for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
+                            double delta = entry.getValue().getCurrentPosition() - startPositions.get(entry.getKey());
+                            totalTicks += Math.abs(delta);
+                            count++;
+                        }
+                        double travelledInches = (totalTicks / count) / strafeTicksPerInch;
+                        if (travelledInches >= requestedDistance) break;
+                    }
+                    mecanumDrive(0, 0, strafeSign * powerValue);
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            } finally {
+                for (MotorController mc : motor.values()) mc.stop();
+                for (String key : power.keySet()) power.put(key, 0.0);
+            }
+        }
+    }
 
     private final boolean positionControlEnabled;
     private Angle target = new Angle();
@@ -232,7 +369,6 @@ public class DriveTrain {
         /// Adds a [MotorController] to the [DriveTrain].
         ///
         /// Only works for motor controllers that have an [Orientation] initialized, will have no effect otherwise.
-        /// Drive motors should be used for the drive train, not servos.
         /// @param motor A motor controller
         /// @return This builder
         public Builder motor(MotorController motor) {
@@ -320,8 +456,6 @@ public class DriveTrain {
         /// [PIDController#tune(String, PIDCoefficients)].
         /// @param pidCoefficients An object with instructions to tune the PID loop
         /// @return This builder
-        ///
-        /// @see PIDController
         public Builder pointPIDConstants(PIDCoefficients pidCoefficients) {
             kp_p = pidCoefficients.p; ki_p = pidCoefficients.i; kd_p = pidCoefficients.d;
             tuneP = true;
@@ -344,8 +478,6 @@ public class DriveTrain {
         /// [PIDController#tune(String, double, double, double)].
         /// @param pidCoefficients An object with instructions to tune the PID loop
         /// @return This builder
-        ///
-        /// @see PIDController
         public Builder motionPIDConstants(PIDCoefficients pidCoefficients) {
             kp_m = pidCoefficients.p; ki_m = pidCoefficients.i; kd_m = pidCoefficients.d;
             tuneM = true;
@@ -421,7 +553,7 @@ public class DriveTrain {
     ///
     /// @see DriveType#X
     public void xDrive(double powerRightX, double powerLeftY, double powerLeftX) {
-        double powerVar = powerRightX * 0.25;
+            double powerVar = powerRightX * 0.25;
         for (Map.Entry<String, Orientation> entry : orientation.entrySet()) {
             if (Orientation.isRight(entry.getValue())) {
                 power.replace(entry.getKey(), powerLeftY + powerVar);
@@ -564,7 +696,7 @@ public class DriveTrain {
     /// An autonomous holonomic driving system that will use PID loops and a mecanum drive base to move the robot to the target position
     /// set in [#setTargetPose(Pose)].
     ///
-    /// Uses the [#poseSupplier] to find the heading angle to correctly orient the drive and the current position of the
+    /// Uses the [#poseSupplier] to find the heading angle of the robot and the current position of the
     /// robot on the field. Will return `False` if position control is not enabled.
     ///
     /// Uses a PID loop to move to the target position. Will have no effect and return `False` if the
@@ -710,8 +842,7 @@ public class DriveTrain {
             }
         };
     }
-
-    /// Tunes and/or initializes the PID loop used to rotate to a target angle in
+      /// Tunes and/or initializes the PID loop used to rotate to a target angle in
     /// [#fieldOrientedMecanumDrive(Vector, Vector, double, boolean)] and [#posPIDMecanumDrive(double, double, double, boolean)] using
     /// [PIDController#tune(String, double, double, double)].
     /// @param kp The `p` constant
@@ -822,7 +953,7 @@ public class DriveTrain {
     }
 
     /// Returns the error between the current position and the target position set in [#setTargetPose(Pose)] as a [Vector].
-    /// @return The position error
+    /// @return The point error
     public Vector getPointError() {
         return Geometry.subtract(targetPose.pos, poseSupplier.get().pos);
     }
@@ -888,7 +1019,7 @@ public class DriveTrain {
 
     /// Calculates the [Vector] of motion for the entire drive train by
     /// combining the vectors of motion from each [MotorController] calculated using [#motorMotionVector(String)].
-    /// @return The motion vector of the drive train
+    /// @return The motion vector of the entire drive train
     public Vector driveTrainVector() {
         Vector v = new Vector(0, 0);
         for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
