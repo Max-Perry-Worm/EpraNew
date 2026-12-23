@@ -126,7 +126,7 @@ public class DriveTrain {
     private final DriveType driveType;
 
     /** Direction for encoder-assisted strafing. */
-    public enum Direction { LEFT, RIGHT }
+    public enum Direction { LEFT, RIGHT, FORWARD, BACKWARD }
 
     // Robot-specific calibration. Set these before using distance-based strafing.
     private double strafeTicksPerInch = Double.NaN;
@@ -139,13 +139,77 @@ public class DriveTrain {
     public void setStrafeCalibration(double ticksPerInch, double maxInchesPerSecond) {
         if (!(ticksPerInch > 0) || !(maxInchesPerSecond > 0)
                 || !Double.isFinite(ticksPerInch) || !Double.isFinite(maxInchesPerSecond)) {
-            throw new IllegalArgumentException("Strafe calibration values must be positive and finite.");
+            throw new IllegalArgumentException("Calibration values must be positive and finite.");
         }
         this.strafeTicksPerInch = ticksPerInch;
         this.maxStrafeInchesPerSecond = maxInchesPerSecond;
     }
 
-    /** Start a named-parameter strafe operation. Call exactly two of speed(), time(), distance(), then run(). */
+    /** Accepts values such as "537", "537/2pi", or "537/(2*pi)". */
+    public void setStrafeCalibration(String ticksPerInch, double maxInchesPerSecond) {
+        setStrafeCalibration(parseCalibration(ticksPerInch), maxInchesPerSecond);
+    }
+
+    private static double parseCalibration(String expression) {
+        String value = expression.toLowerCase().replace(" ", "").replace("(", "").replace(")", "");
+        try {
+            if (!value.contains("/")) return Double.parseDouble(value);
+            String[] parts = value.split("/", -1);
+            if (parts.length != 2) throw new NumberFormatException();
+            double numerator = Double.parseDouble(parts[0]);
+            String denominator = parts[1];
+            double divisor = denominator.endsWith("pi")
+                    ? Double.parseDouble(denominator.substring(0, denominator.length() - 2).replace("*", "")) * Math.PI
+                    : Double.parseDouble(denominator);
+            return numerator / divisor;
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("Use a numeric value or a fraction such as 537/(2*pi).", e);
+        }
+    }
+
+    /** Fluent per-motor direction calibration. Names may be supplied in any case. */
+    public MotorMapCalibration calibrateMotor() { return new MotorMapCalibration(); }
+
+    public final class MotorMapCalibration {
+        private double whenPower = 1.0;
+        public MotorMapCalibration whenPower(double powerValue) {
+            if (!Double.isFinite(powerValue) || powerValue < 0 || powerValue > 1)
+                throw new IllegalArgumentException("Calibration power must be from 0 through 1.");
+            whenPower = powerValue;
+            return this;
+        }
+        public MotorMapCalibration motor(String motorName, Motor.Direction direction) {
+            MotorController controller = findMotor(motorName);
+            if (controller == null) throw new IllegalArgumentException("Unknown drive motor: " + motorName);
+            controller.setDirection(direction);
+            return this;
+        }
+        public MotorMapCalibration leftFront(Motor.Direction d) { return motor("leftfront", d); }
+        public MotorMapCalibration rightFront(Motor.Direction d) { return motor("rightfront", d); }
+        public MotorMapCalibration leftBack(Motor.Direction d) { return motor("leftback", d); }
+        public MotorMapCalibration rightBack(Motor.Direction d) { return motor("rightback", d); }
+        public double whenPower() { return whenPower; }
+    }
+
+    private MotorController findMotor(String requested) {
+        String normalized = requested.toLowerCase().replace("_", "").replace("-", "").replace(" ", "");
+        for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
+            String key = entry.getKey().toLowerCase().replace("_", "").replace("-", "").replace(" ", "");
+            if (key.equals(normalized)) return entry.getValue();
+            Orientation o = orientation.get(entry.getKey());
+            String alias = switch (o) {
+                case LEFT_FRONT -> "leftfront";
+                case RIGHT_FRONT -> "rightfront";
+                case LEFT_BACK -> "leftback";
+                case RIGHT_BACK -> "rightback";
+                default -> "";
+            };
+            if (alias.equals(normalized)) return entry.getValue();
+        }
+        return null;
+    }
+
+    /** Start a named-parameter translation operation. Call exactly two of speed(), time(), distance(), then run(). */
     public StrafeBuilder strafe(Direction direction) {
         if (direction == null) throw new IllegalArgumentException("Direction cannot be null.");
         return new StrafeBuilder(direction);
@@ -230,7 +294,7 @@ public class DriveTrain {
             }
 
             long startNanos = System.nanoTime();
-            double strafeSign = (direction == Direction.LEFT) ? 1.0 : -1.0;
+            double strafeSign = (direction == Direction.LEFT || direction == Direction.FORWARD) ? 1.0 : -1.0;
             try {
                 while (true) {
                     if (Thread.currentThread().isInterrupted()) break;
@@ -247,7 +311,11 @@ public class DriveTrain {
                         double travelledInches = (totalTicks / count) / strafeTicksPerInch;
                         if (travelledInches >= requestedDistance) break;
                     }
-                    mecanumDrive(0, 0, strafeSign * powerValue);
+                    if (direction == Direction.LEFT || direction == Direction.RIGHT) {
+                        mecanumDrive(0, 0, strafeSign * powerValue);
+                    } else {
+                        mecanumDrive(0, strafeSign * powerValue, 0);
+                    }
                     try {
                         Thread.sleep(5);
                     } catch (InterruptedException e) {
