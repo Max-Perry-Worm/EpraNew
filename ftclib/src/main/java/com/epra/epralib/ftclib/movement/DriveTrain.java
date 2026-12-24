@@ -490,6 +490,8 @@ public class DriveTrain {
         /// @return This builder
         ///
         /// @see PIDController
+        /// Additions coded by Max-Perry-Worm
+
         public Builder anglePIDConstants(double kp, double ki, double kd) {
             kp_a = kp; ki_a = ki; kd_a = kd;
             tuneA = true;
