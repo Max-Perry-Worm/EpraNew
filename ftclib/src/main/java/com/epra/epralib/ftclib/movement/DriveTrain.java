@@ -131,6 +131,50 @@ public class DriveTrain {
     // Robot-specific calibration. Set these before using distance-based strafing.
     private double strafeTicksPerInch = Double.NaN;
     private double maxStrafeInchesPerSecond = Double.NaN;
+    private final Map<String, StrafeEncoder> strafeEncoders = new HashMap<>();
+    private final Map<String, Double> strafeMotorMaxSpeeds = new HashMap<>();
+
+    private static final class StrafeEncoder {
+        final MotorController controller;
+        final double ticksPerInch;
+        final double sign;
+        StrafeEncoder(MotorController controller, double ticksPerInch, double sign) {
+            this.controller = controller;
+            this.ticksPerInch = ticksPerInch;
+            this.sign = sign;
+        }
+    }
+
+    /** Adds/replaces an encoder used only for measuring strafe distance. This may be a drive motor
+     * or a dedicated odometry encoder MotorController that is not part of this DriveTrain. */
+    public DriveTrain addStrafeEncoder(String name, MotorController encoder, double ticksPerInch) {
+        return addStrafeEncoder(name, encoder, ticksPerInch, 1.0);
+    }
+
+    /** sign should be 1 or -1; absolute travel is used, so sign is retained for future directional use. */
+    public DriveTrain addStrafeEncoder(String name, MotorController encoder, double ticksPerInch, double sign) {
+        if (name == null || name.trim().isEmpty() || encoder == null
+                || !Double.isFinite(ticksPerInch) || ticksPerInch <= 0
+                || !Double.isFinite(sign) || sign == 0) {
+            throw new IllegalArgumentException("Encoder name, controller, positive ticks-per-inch, and nonzero sign are required.");
+        }
+        if (!encoder.positionMonitoringEnabled()) throw new IllegalArgumentException("Strafe encoder must support position monitoring.");
+        strafeEncoders.put(name, new StrafeEncoder(encoder, ticksPerInch, Math.signum(sign)));
+        return this;
+    }
+
+    /** Removes a named dedicated/mixed strafe encoder. */
+    public DriveTrain removeStrafeEncoder(String name) { strafeEncoders.remove(name); return this; }
+
+    /** Sets the calibrated maximum linear speed for an individual drive motor at full power. */
+    public DriveTrain setStrafeMotorMaxSpeed(String motorName, double inchesPerSecond) {
+        MotorController mc = findMotor(motorName);
+        if (mc == null) throw new IllegalArgumentException("Unknown drive motor: " + motorName);
+        if (!Double.isFinite(inchesPerSecond) || inchesPerSecond <= 0)
+            throw new IllegalArgumentException("Maximum motor speed must be positive and finite.");
+        strafeMotorMaxSpeeds.put(mc.toString(), inchesPerSecond);
+        return this;
+    }
 
     /**
      * Configure strafe calibration. ticksPerInch is the average absolute drive-encoder
@@ -209,6 +253,19 @@ public class DriveTrain {
         return null;
     }
 
+    private void applyStrafeMotorSpeedLimits() {
+        if (strafeMotorMaxSpeeds.isEmpty()) return;
+        double reference = Double.POSITIVE_INFINITY;
+        for (double value : strafeMotorMaxSpeeds.values()) reference = Math.min(reference, value);
+        if (!Double.isFinite(reference) || reference <= 0) return;
+        for (Map.Entry<String, Double> entry : strafeMotorMaxSpeeds.entrySet()) {
+            double current = power.getOrDefault(entry.getKey(), 0.0);
+            double scaled = current * Math.min(1.0, entry.getValue() / reference);
+            power.put(entry.getKey(), scaled);
+        }
+        setMotorPowers();
+    }
+
     /** Start a named-parameter translation operation. Call exactly two of speed(), time(), distance(), then run(). */
     public StrafeBuilder strafe(Direction direction) {
         if (direction == null) throw new IllegalArgumentException("Direction cannot be null.");
@@ -262,7 +319,7 @@ public class DriveTrain {
             if (requestedDistance != null && (!Double.isFinite(requestedDistance) || requestedDistance <= 0)) {
                 throw new IllegalArgumentException("Distance must be positive inches.");
             }
-            if (requestedDistance != null && !(strafeTicksPerInch > 0)) {
+            if (requestedDistance != null && !(strafeTicksPerInch > 0) && strafeEncoders.isEmpty()) {
                 throw new IllegalStateException("Call setStrafeCalibration(ticksPerInch, maxInchesPerSecond) first.");
             }
 
@@ -270,26 +327,32 @@ public class DriveTrain {
             if (requestedSpeed != null) {
                 powerValue = requestedSpeed;
             } else {
-                if (!(maxStrafeInchesPerSecond > 0)) {
-                    throw new IllegalStateException("Call setStrafeCalibration(ticksPerInch, maxInchesPerSecond) first.");
+                double calibratedMaxSpeed = maxStrafeInchesPerSecond;
+                for (double motorSpeed : strafeMotorMaxSpeeds.values())
+                    calibratedMaxSpeed = Double.isFinite(calibratedMaxSpeed) ? Math.min(calibratedMaxSpeed, motorSpeed) : motorSpeed;
+                if (!(calibratedMaxSpeed > 0)) {
+                    throw new IllegalStateException("Call setStrafeCalibration(...) or configure per-motor maximum speeds first.");
                 }
-                // Approximate required power from calibrated full-power speed.
-                powerValue = requestedDistance / (requestedTime * maxStrafeInchesPerSecond);
+                // Use the slowest configured wheel as the safe drivetrain speed limit.
+                powerValue = requestedDistance / (requestedTime * calibratedMaxSpeed);
                 if (powerValue > 1) throw new IllegalArgumentException("Requested distance/time exceeds calibrated maximum speed.");
                 if (powerValue <= 0) throw new IllegalArgumentException("Calculated speed must be positive.");
             }
 
             Map<String, Double> startPositions = new HashMap<>();
             if (requestedDistance != null) {
-                for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
-                    MotorController mc = entry.getValue();
-                    if (!mc.positionMonitoringEnabled()) {
-                        throw new IllegalStateException("Every drive motor must have encoder position monitoring enabled.");
+                if (strafeEncoders.isEmpty()) {
+                    for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
+                        MotorController mc = entry.getValue();
+                        if (!mc.positionMonitoringEnabled()) continue;
+                        startPositions.put(entry.getKey(), mc.getCurrentPosition());
                     }
-                    startPositions.put(entry.getKey(), mc.getCurrentPosition());
-                }
-                if (startPositions.size() < 4) {
-                    throw new IllegalStateException("At least four configured drive motors are required for mecanum strafing.");
+                    if (startPositions.size() < 2)
+                        throw new IllegalStateException("Configure at least two drive encoders or add dedicated strafe encoders.");
+                } else {
+                    for (Map.Entry<String, StrafeEncoder> entry : strafeEncoders.entrySet())
+                        startPositions.put(entry.getKey(), entry.getValue().controller.getCurrentPosition());
+                    if (startPositions.isEmpty()) throw new IllegalStateException("No strafe encoders configured.");
                 }
             }
 
@@ -301,14 +364,22 @@ public class DriveTrain {
                     double elapsed = (System.nanoTime() - startNanos) / 1_000_000_000.0;
                     if (requestedTime != null && elapsed >= requestedTime) break;
                     if (requestedDistance != null) {
-                        double totalTicks = 0;
+                        double totalInches = 0;
                         int count = 0;
-                        for (Map.Entry<String, MotorController> entry : motor.entrySet()) {
-                            double delta = entry.getValue().getCurrentPosition() - startPositions.get(entry.getKey());
-                            totalTicks += Math.abs(delta);
-                            count++;
+                        if (strafeEncoders.isEmpty()) {
+                            for (Map.Entry<String, Double> entry : startPositions.entrySet()) {
+                                double delta = motor.get(entry.getKey()).getCurrentPosition() - entry.getValue();
+                                totalInches += Math.abs(delta) / strafeTicksPerInch;
+                                count++;
+                            }
+                        } else {
+                            for (Map.Entry<String, StrafeEncoder> entry : strafeEncoders.entrySet()) {
+                                double delta = entry.getValue().controller.getCurrentPosition() - startPositions.get(entry.getKey());
+                                totalInches += Math.abs(delta) / entry.getValue().ticksPerInch;
+                                count++;
+                            }
                         }
-                        double travelledInches = (totalTicks / count) / strafeTicksPerInch;
+                        double travelledInches = totalInches / Math.max(1, count);
                         if (travelledInches >= requestedDistance) break;
                     }
                     if (direction == Direction.LEFT || direction == Direction.RIGHT) {
@@ -316,6 +387,7 @@ public class DriveTrain {
                     } else {
                         mecanumDrive(0, strafeSign * powerValue, 0);
                     }
+                    applyStrafeMotorSpeedLimits();
                     try {
                         Thread.sleep(5);
                     } catch (InterruptedException e) {
