@@ -1,3 +1,4 @@
+
 package com.epra.epralib.ftclib.movement;
 
 import com.qualcomm.robotcore.hardware.VoltageSensor;
@@ -87,6 +88,12 @@ public final class AutoAdjust {
          */
         public Settings basespeed(double percent) {
             motor.setAutoAdjustBaseSpeed(percent);
+            return this;
+        }
+
+        /** Sets the closed-loop target in motor RPM instead of encoder ticks/second. */
+        public Settings targetRpm(double rpm) {
+            motor.setAutoAdjustTargetRpm(rpm);
             return this;
         }
     }
