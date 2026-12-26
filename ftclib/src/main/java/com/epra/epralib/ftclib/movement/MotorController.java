@@ -69,7 +69,8 @@ public class MotorController implements Motor, DataLogger {
     // Optional closed-loop power adjustment configured through AutoAdjust.
     private boolean autoAdjustEnabled;
     private double autoAdjustBasePower = 0.25;
-    private double autoAdjustTargetVelocity;
+    private double autoAdjustTargetRpm;
+    private boolean autoAdjustTargetRpmConfigured;
     private double autoAdjustIntegral;
     private double autoAdjustLastPosition;
     private long autoAdjustLastTime;
@@ -664,6 +665,18 @@ public class MotorController implements Motor, DataLogger {
     }
 
     public boolean isAutoAdjustEnabled() { return autoAdjustEnabled; }
+    /** Returns the configured motor encoder ticks per revolution. */
+    public double getTicksPerRevolution() { return ticksPerRevolution; }
+    /** Returns the last AutoAdjust target in RPM (zero until calibrated). */
+    public double getAutoAdjustTargetRpm() { return autoAdjustTargetRpm; }
+    /** Sets an explicit RPM target. If unset, AutoAdjust captures the RPM reached at base speed. */
+    public void setAutoAdjustTargetRpm(double rpm) {
+        if (!Double.isFinite(rpm) || rpm <= 0) throw new IllegalArgumentException("Target RPM must be positive and finite.");
+        autoAdjustTargetRpm = rpm;
+        autoAdjustTargetRpmConfigured = true;
+        autoAdjustCalibrated = true;
+        autoAdjustIntegral = 0.0;
+    }
     public double getAutoAdjustBaseSpeed() { return autoAdjustBasePower * 100.0; }
 
     /** Called by AutoAdjust once per control-loop iteration. */
@@ -673,15 +686,15 @@ public class MotorController implements Motor, DataLogger {
         long elapsed = now - autoAdjustLastTime;
         if (elapsed < 10) return;
         double position = motor.getCurrentPosition();
-        double measuredVelocity = (position - autoAdjustLastPosition) * 1000.0 / elapsed;
+        double measuredRpm = (position - autoAdjustLastPosition) * 60000.0 / (elapsed * ticksPerRevolution);
         autoAdjustLastPosition = position;
         autoAdjustLastTime = now;
 
         // Let the motor reach its initial open-loop operating point before capturing its target speed.
         if (!autoAdjustCalibrated) {
             setPower(autoAdjustBasePower);
-            if (now - autoAdjustStartTime >= 400 && Math.abs(measuredVelocity) > 1.0) {
-                autoAdjustTargetVelocity = measuredVelocity;
+            if (now - autoAdjustStartTime >= 400 && Math.abs(measuredRpm) > 0.1) {
+                if (!autoAdjustTargetRpmConfigured) autoAdjustTargetRpm = measuredRpm;
                 autoAdjustCalibrated = true;
                 autoAdjustIntegral = 0.0;
             }
@@ -690,10 +703,11 @@ public class MotorController implements Motor, DataLogger {
 
         // Normalize voltage compensation; clamp it to avoid extreme corrections from bad sensor readings.
         double compensation = Math.max(0.75, Math.min(1.35, voltageScale));
-        double error = autoAdjustTargetVelocity - measuredVelocity;
+        double error = autoAdjustTargetRpm - measuredRpm;
         double dt = elapsed / 1000.0;
-        autoAdjustIntegral = Math.max(-0.35, Math.min(0.35, autoAdjustIntegral + error * dt * 0.00008));
-        double correction = error * 0.0008 + autoAdjustIntegral;
+        double normalizedError = error / Math.max(1.0, Math.abs(autoAdjustTargetRpm));
+        autoAdjustIntegral = Math.max(-0.35, Math.min(0.35, autoAdjustIntegral + normalizedError * dt * 0.08));
+        double correction = normalizedError * 0.20 + autoAdjustIntegral;
         double output = autoAdjustBasePower * compensation + correction;
         output = Math.max(0.0, Math.min(1.0, output));
         setPower(output);
